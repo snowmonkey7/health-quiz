@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>健康競賽｜學生端</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script src="common.js"></script>
+</head>
+<body>
+<div class="stu" id="app"></div>
+<script>
+let team = Number(store('hq_team')) || 0;
+let game = null;
+let presenceRef = null;
+let pressing = false;
+const app = document.getElementById('app');
+let lastHtml = '';
+function paint(h) { if (h !== lastHtml) { lastHtml = h; app.innerHTML = h; } }
+
+function setPresence() {
+  if (!db) return;
+  if (presenceRef) { presenceRef.remove(); presenceRef = null; }
+  if (!team) return;
+  presenceRef = db.ref('presence/t' + team).push();
+  if (connected) { presenceRef.onDisconnect().remove(); presenceRef.set(true); }
+}
+let connected = false;
+if (db) db.ref('.info/connected').on('value', s => {
+  connected = !!s.val();
+  if (connected && presenceRef) { presenceRef.onDisconnect().remove(); presenceRef.set(true); }
+});
+
+function chooseTeam(t) { team = t; store('hq_team', String(t)); setPresence(); render(); }
+function changeTeam() { if (presenceRef) { presenceRef.remove(); presenceRef = null; } team = 0; store('hq_team', null); render(); }
+
+function press() {
+  if (!game || pressing) return;
+  pressing = true;
+  const key = 't' + team;
+  db.ref('game').transaction(g => {
+    if (!g) return g;
+    if (g.status !== 'playing' || g.phase !== 'countdown') return;
+    const q = g.qs && g.qs[g.idx];
+    if (!q || q.t !== 'tf') return;
+    if ((g.locked && g.locked[key]) || (g.early && g.early[key])) return;
+    if (serverNow() < g.cdStart + COUNTDOWN_MS) {   // 偷按
+      g.early = g.early || {}; g.early[key] = true; return g;
+    }
+    if (g.buzz) return;
+    g.buzz = { team: team };
+    g.phase = 'buzzed';
+    return g;
+  }).finally(() => { pressing = false; });
+}
+
+function buzzButton(g, q) {
+  const key = 't' + team;
+  const locked = g.locked && g.locked[key];
+  const early = g.early && g.early[key];
+  if (g.phase === 'reading') return '<button class="buzz off" disabled>等待主持人開始倒數</button>';
+  if (g.phase === 'countdown') {
+    if (locked) return '<button class="buzz off" disabled>本題不能再搶答</button>';
+    if (early) return '<button class="buzz off" disabled>偷按了！<br>這次不能搶答</button>';
+    const left = openAt(g) - serverNow();
+    if (left > 0) return `<button class="buzz wait" onpointerdown="press()">${Math.ceil(left / 1000)}<br><small style="font-size:1.2rem">還不能按！</small></button>`;
+    return '<button class="buzz go" onpointerdown="press()">搶答！</button>';
+  }
+  if (g.phase === 'buzzed' && g.buzz) {
+    if (g.buzz.team === team) return '<button class="buzz won" disabled>搶到了！<br>請舉牌回答</button>';
+    return `<button class="buzz off" disabled>第 ${g.buzz.team} 隊搶到</button>`;
+  }
+  if (g.phase === 'revealed') return '';
+  return '<button class="buzz off" disabled>請稍候</button>';
+}
+
+function render() {
+  if (configMissing) return;
+  if (!team) {
+    paint(`<h1 style="text-align:center">健康競賽</h1><p class="muted" style="text-align:center;font-size:1.2rem">請選擇你們是第幾隊</p>
+      <div class="pick-grid">${TEAMS.map(t => `<button style="background:${TEAM_COLORS[t]}" onclick="chooseTeam(${t})">第 ${t} 隊</button>`).join('')}</div>`);
+    return;
+  }
+  const top = `<div class="stu-top"><span class="team-chip" style="background:${TEAM_COLORS[team]}">第 ${team} 隊</span>
+    <span>${game && game.scores ? '本隊分數：<b style="font-size:1.4rem">' + ((game.scores['t' + team]) || 0) + '</b>' : ''}</span>
+    <button class="link-btn" onclick="changeTeam()">更換隊伍</button></div>`;
+  const g = game;
+  if (!g || g.status !== 'playing' && g.status !== 'finished') {
+    paint(top + '<div class="card status-big">等待老師開始比賽…</div>');
+    return;
+  }
+  if (g.status === 'finished') {
+    const r = ranking(g.scores);
+    const me = r.find(x => x.team === team);
+    paint(top + `<div class="card status-big">比賽結束！<br>本隊 ${me.score} 分，第 ${me.rank} 名</div>
+      <div class="card">${r.map(x => `<div class="opt"><b>${x.rank}</b>第 ${x.team} 隊　${x.score} 分</div>`).join('')}</div>`);
+    return;
+  }
+  const q = g.qs[g.idx];
+  let body = `<div class="card"><span class="pill ${q.t}">第 ${g.idx + 1} 題・${typeLabel(q)}</span><p class="q-text">${esc(q.q)}</p>`;
+  if (q.t === 'mc') {
+    body += '<div class="opts">' + q.o.map((o, i) => `<div class="opt ${g.phase === 'revealed' && i === q.a ? 'right' : ''}"><b>${LETTERS[i]}</b><span>${esc(o)}</span></div>`).join('') + '</div>';
+  }
+  if (g.phase === 'revealed') {
+    body += `<div class="reveal">正確答案：<span class="ans">${esc(answerText(q))}</span>${q.e ? '<br>' + esc(q.e) : ''}</div>`;
+  }
+  body += '</div>';
+  if (q.t === 'tf') body += buzzButton(g, q);
+  else if (g.phase === 'raise') body += '<div class="card status-big" style="color:var(--red)">請舉牌！</div>';
+  else if (g.phase === 'reading') body += '<div class="card status-big muted">聽主持人唸題目</div>';
+  paint(top + body);
+}
+
+if (db) {
+  setPresence();
+  db.ref('game').on('value', s => { game = s.val(); render(); });
+  setInterval(() => { if (game && game.phase === 'countdown') render(); }, 150);
+}
+render();
+</script>
+</body>
+</html>

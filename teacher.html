@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>健康競賽｜教師端</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script src="common.js"></script>
+</head>
+<body>
+<div id="login" class="login card hidden">
+  <h2>教師端登入</h2>
+  <input id="pw" type="password" inputmode="numeric" placeholder="請輸入密碼" onkeydown="if(event.key==='Enter')login()">
+  <button class="btn primary big" style="width:100%" onclick="login()">進入</button>
+  <p id="pwErr" class="muted"></p>
+</div>
+
+<div id="app" class="tch hidden">
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">健康競賽・主持人</h2>
+      <div class="row">
+        <a class="btn" href="screen.html" target="_blank">開投影幕畫面</a>
+        <button class="btn primary" onclick="startGame()">開始新比賽</button>
+      </div>
+    </div>
+    <p class="muted" id="bankInfo" style="margin:8px 0 0"></p>
+  </div>
+
+  <div class="card" id="qCard"></div>
+
+  <div class="card">
+    <h2>各隊分數（可手動修正）</h2>
+    <div class="team-table" id="teams"></div>
+  </div>
+
+  <div class="card">
+    <h2>工具</h2>
+    <div class="row">
+      <label class="btn">匯入題庫 JSON<input type="file" accept=".json,application/json" class="hidden" onchange="importBank(this)"></label>
+      <button class="btn" onclick="resetUsed()">重設出題紀錄</button>
+      <button class="btn" onclick="skipQuestion()">略過這一題</button>
+      <button class="btn bad" onclick="endGame()">結束比賽回到等待畫面</button>
+    </div>
+    <p class="muted" id="toolMsg"></p>
+  </div>
+</div>
+
+<script>
+let game = null, presence = {}, mcJudge = {}, judgeIdx = -1;
+
+function login() {
+  const v = document.getElementById('pw').value.trim();
+  if (v === TEACHER_PASSWORD) { try { sessionStorage.setItem('hq_t', '1'); } catch (e) {} showApp(); }
+  else document.getElementById('pwErr').textContent = '密碼錯誤';
+}
+function showApp() {
+  document.getElementById('login').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  if (!db) return;
+  db.ref('game').on('value', s => { game = s.val(); render(); });
+  db.ref('presence').on('value', s => { const v = s.val() || {}; presence = {}; Object.keys(v).forEach(k => presence[k] = true); render(); });
+  db.ref('bankInfo').on('value', s => {
+    const b = s.val();
+    document.getElementById('bankInfo').textContent = b ? `題庫：是非題 ${b.tf} 題、選擇題 ${b.mc} 題` : '⚠️ 還沒有題庫，請先到下方「工具」匯入題庫 JSON。';
+  });
+  setInterval(() => { if (game && game.phase === 'countdown') render(); }, 200);
+}
+
+const upd = obj => db.ref('game').update(obj);
+const msg = t => { document.getElementById('toolMsg').textContent = t; };
+
+async function startGame() {
+  if (game && game.status === 'playing' && !confirm('目前有比賽進行中，確定要重新開始？')) return;
+  const [bs, us] = await Promise.all([db.ref('bank').once('value'), db.ref('used').once('value')]);
+  const bank = bs.val();
+  if (!bank || !bank.tf || !bank.mc) { alert('還沒有題庫，請先匯入題庫 JSON。'); return; }
+  const used = us.val() || {};
+  const tf = pickFrom(bank.tf.length, used.tf, 5);
+  const mc = pickFrom(bank.mc.length, used.mc, 5);
+  const qs = tf.picked.map(i => ({ t: 'tf', q: bank.tf[i].q, a: !!bank.tf[i].a, e: bank.tf[i].e || '' }))
+    .concat(mc.picked.map(i => ({ t: 'mc', q: bank.mc[i].q, o: bank.mc[i].o, a: bank.mc[i].a, e: bank.mc[i].e || '', c: bank.mc[i].c || '' })));
+  await db.ref('used').set({ tf: tf.used, mc: mc.used });
+  const scores = {}; TEAMS.forEach(t => scores['t' + t] = 0);
+  await db.ref('game').set({ status: 'playing', idx: 0, qs, scores, phase: 'reading', startedAt: TS() });
+  const tfLeft = bank.tf.length - Object.keys(tf.used).length, mcLeft = bank.mc.length - Object.keys(mc.used).length;
+  msg(`已出題。這一輪還沒出過：是非題 ${tfLeft} 題、選擇題 ${mcLeft} 題。`);
+}
+
+function startCountdown() { upd({ phase: 'countdown', cdStart: TS(), buzz: null, early: null }); }
+
+function judgeTf(kind) {
+  const t = game.buzz && game.buzz.team; if (!t) return;
+  const k = 't' + t;
+  if (kind === 'right') upd({ [`scores/${k}`]: INC(1), phase: 'revealed', result: Object.assign({}, game.result || {}, { [k]: 'right' }), msg: null });
+  else if (kind === 'wrong') upd({ [`scores/${k}`]: INC(-1), phase: 'revealed', result: Object.assign({}, game.result || {}, { [k]: 'wrong' }), msg: null });
+  else {
+    const locked = Object.assign({}, game.locked || {}, { [k]: true });
+    const allLocked = TEAMS.every(x => locked['t' + x]);
+    const u = { [`scores/${k}`]: INC(-1), [`locked/${k}`]: true, buzz: null, early: null, result: Object.assign({}, game.result || {}, { [k]: 'wrong' }) };
+    if (allLocked) Object.assign(u, { phase: 'reading', cdStart: null, msg: `第 ${t} 隊未回答（−1）。所有隊伍都不能搶答了，請公布答案。` });
+    else Object.assign(u, { phase: 'countdown', cdStart: TS(), msg: `第 ${t} 隊未回答（−1），其他隊重新搶答` });
+    upd(u);
+  }
+}
+
+function reveal() { upd({ phase: 'revealed' }); }
+function raise() { upd({ phase: 'raise' }); }
+
+function setJudge(t, v) { mcJudge['t' + t] = v; render(); }
+function confirmMc() {
+  const u = { phase: 'revealed', result: {} };
+  TEAMS.forEach(t => {
+    const k = 't' + t, v = mcJudge[k] || 'none';
+    u.result[k] = v;
+    if (v === 'right') u[`scores/${k}`] = INC(1);
+    if (v === 'wrong') u[`scores/${k}`] = INC(-1);
+  });
+  upd(u);
+}
+
+function nextQ() {
+  if (game.idx >= game.qs.length - 1) { upd({ status: 'finished', phase: null, buzz: null, locked: null, early: null, result: null, msg: null, cdStart: null }); return; }
+  upd({ idx: game.idx + 1, phase: 'reading', buzz: null, locked: null, early: null, result: null, msg: null, cdStart: null });
+}
+function skipQuestion() { if (game && game.status === 'playing' && confirm('略過這一題（不計分）？')) nextQ(); }
+function endGame() { if (confirm('結束比賽並回到等待畫面？')) db.ref('game').set({ status: 'idle' }); }
+function adjust(t, d) { db.ref('game/scores/t' + t).set(INC(d)); }
+
+async function resetUsed() {
+  if (!confirm('清除出題紀錄後，所有題目都會重新被抽到。確定？')) return;
+  await db.ref('used').remove(); msg('已清除出題紀錄。');
+}
+
+function importBank(input) {
+  const f = input.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = async () => {
+    try {
+      const d = JSON.parse(r.result);
+      if (!Array.isArray(d.tf) || !Array.isArray(d.mc)) throw new Error('格式不對，需要有 tf 與 mc 兩個清單');
+      if (!confirm(`要匯入 是非題 ${d.tf.length} 題、選擇題 ${d.mc.length} 題嗎？（會取代舊題庫並清除出題紀錄）`)) return;
+      msg('上傳中…');
+      await db.ref('bank').set({ tf: d.tf, mc: d.mc });
+      await db.ref('bankInfo').set({ tf: d.tf.length, mc: d.mc.length, at: TS() });
+      await db.ref('used').remove();
+      msg('題庫匯入完成！');
+    } catch (e) { alert('匯入失敗：' + e.message); }
+    input.value = '';
+  };
+  r.readAsText(f, 'utf-8');
+}
+
+function qCardHtml(g) {
+  if (!g || g.status !== 'playing') {
+    if (g && g.status === 'finished') {
+      const r = ranking(g.scores);
+      return `<h2>比賽結束</h2>${r.map(x => `<div class="opt"><b>${x.rank}</b>第 ${x.team} 隊　${x.score} 分</div>`).join('')}
+        <div class="row" style="margin-top:12px"><button class="btn primary big" onclick="startGame()">再來一場</button></div>`;
+    }
+    return '<h2>等待開始</h2><p class="muted">學生掃投影幕上的 QR code 加入後，按「開始新比賽」。</p>';
+  }
+  const q = g.qs[g.idx];
+  if (judgeIdx !== g.idx) { judgeIdx = g.idx; mcJudge = {}; }
+  let h = `<div class="row" style="justify-content:space-between"><span class="pill ${q.t}">第 ${g.idx + 1} / ${g.qs.length} 題・${typeLabel(q)}</span></div>
+    <p class="q-text">${esc(q.q)}</p>`;
+  if (q.t === 'mc') h += '<div class="opts">' + q.o.map((o, i) => `<div class="opt ${i === q.a ? 'right' : ''}"><b>${LETTERS[i]}</b><span>${esc(o)}</span></div>`).join('') + '</div>';
+  h += `<div class="answer-box" style="margin-top:10px">答案：${esc(answerText(q))}${q.e ? '<small>' + esc(q.e) + '</small>' : ''}</div>`;
+  h += '<div style="margin-top:14px">';
+  if (g.msg && g.phase !== 'revealed') h += `<p class="muted">${esc(g.msg)}</p>`;
+  const last = g.idx >= g.qs.length - 1;
+  const nextBtn = `<button class="btn primary big" onclick="nextQ()">${last ? '結束，顯示名次' : '下一題 ▶'}</button>`;
+  if (q.t === 'tf') {
+    if (g.phase === 'reading') {
+      h += `<div class="row"><button class="btn primary big" onclick="startCountdown()">開始搶答倒數（5 秒）</button>
+        ${g.locked ? '<button class="btn warn big" onclick="reveal()">公布答案</button>' : ''}</div>`;
+    } else if (g.phase === 'countdown') {
+      const left = openAt(g) - serverNow();
+      const early = TEAMS.filter(t => g.early && g.early['t' + t]);
+      h += `<div class="alert">${left > 0 ? '倒數中… ' + Math.ceil(left / 1000) : '開放搶答中，等待搶答…'}</div>
+        ${early.length ? `<p>偷按（這次不能搶）：${early.map(t => '第 ' + t + ' 隊').join('、')}</p>` : ''}
+        <div class="row" style="margin-top:10px"><button class="btn" onclick="startCountdown()">重新倒數</button>
+        <button class="btn warn" onclick="reveal()">無人搶答，公布答案</button></div>`;
+    } else if (g.phase === 'buzzed' && g.buzz) {
+      const t = g.buzz.team;
+      h += `<div class="alert" style="background:${TEAM_COLORS[t]};color:#fff">第 ${t} 隊 搶到！請第 ${t} 隊回答（5 秒內舉牌）</div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn ok big" onclick="judgeTf('right')">答對 +1</button>
+          <button class="btn bad big" onclick="judgeTf('wrong')">答錯 −1</button>
+          <button class="btn warn big" onclick="judgeTf('noans')">未回答 −1（其他隊再搶）</button>
+        </div>`;
+    } else if (g.phase === 'revealed') {
+      h += `<p>已公布答案。</p><div class="row">${nextBtn}</div>`;
+    }
+  } else {
+    if (g.phase === 'reading') {
+      h += '<div class="row"><button class="btn primary big" onclick="raise()">題目唸完：請舉牌</button></div>';
+    } else if (g.phase === 'raise') {
+      h += '<p>請點選各隊結果（預設：未舉牌）：</p><div class="team-table">' + TEAMS.map(t => {
+        const v = mcJudge['t' + t] || 'none';
+        return `<div class="team-col" style="border-color:${TEAM_COLORS[t]}"><b style="color:${TEAM_COLORS[t]}">第 ${t} 隊</b>
+          <div class="judge">
+            <button class="${v === 'right' ? 'sel-right' : ''}" onclick="setJudge(${t},'right')">答對 +1</button>
+            <button class="${v === 'wrong' ? 'sel-wrong' : ''}" onclick="setJudge(${t},'wrong')">答錯 −1</button>
+            <button class="${v === 'none' ? 'sel-none' : ''}" onclick="setJudge(${t},'none')">未舉牌 0</button>
+          </div></div>`;
+      }).join('') + '</div><div class="row" style="margin-top:12px"><button class="btn ok big" onclick="confirmMc()">確認計分並公布答案</button></div>';
+    } else if (g.phase === 'revealed') {
+      h += `<p>已計分並公布答案。</p><div class="row">${nextBtn}</div>`;
+    }
+  }
+  return h + '</div>';
+}
+
+function teamsHtml(g) {
+  const sc = (g && g.scores) || {};
+  return TEAMS.map(t => `<div class="team-col" style="border-color:${TEAM_COLORS[t]}">
+    <div style="color:${TEAM_COLORS[t]};font-weight:800"><span class="dot ${presence['t' + t] ? 'on' : ''}" style="width:10px;height:10px"></span>第 ${t} 隊</div>
+    <div class="pts">${sc['t' + t] || 0}</div>
+    <div class="adj"><button onclick="adjust(${t},-1)">−</button><button onclick="adjust(${t},1)">＋</button></div></div>`).join('');
+}
+
+let lastQ = '', lastT = '';
+function render() {
+  const q = qCardHtml(game), t = teamsHtml(game);
+  if (q !== lastQ) { lastQ = q; document.getElementById('qCard').innerHTML = q; }
+  if (t !== lastT) { lastT = t; document.getElementById('teams').innerHTML = t; }
+}
+
+if (!configMissing) {
+  let ok = false; try { ok = sessionStorage.getItem('hq_t') === '1'; } catch (e) {}
+  if (ok) showApp(); else document.getElementById('login').classList.remove('hidden');
+}
+</script>
+</body>
+</html>

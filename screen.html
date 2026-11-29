@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>健康競賽｜投影幕</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script src="firebase-config.js"></script>
+<script src="common.js"></script>
+</head>
+<body>
+<div class="scr">
+  <div class="scr-head"><h1>🍎 健康小學堂・搶答練習</h1><div class="prog" id="prog"></div></div>
+  <div class="scr-main" id="main"></div>
+  <div class="scores" id="scores"></div>
+</div>
+<script>
+let game = null, presence = {};
+const QR = qrSvg(studentUrl(), 8);
+let lastMain = '', lastScores = '';
+
+function scoresHtml(g) {
+  const sc = (g && g.scores) || {};
+  return TEAMS.map(t => {
+    const k = 't' + t;
+    const buzzed = g && g.phase === 'buzzed' && g.buzz && g.buzz.team === t;
+    const q = g && g.qs && g.qs[g.idx];
+    const isTf = q && q.t === 'tf' && g.status === 'playing' && g.phase !== 'revealed';
+    const locked = isTf && g.locked && g.locked[k];
+    const early = isTf && g.phase === 'countdown' && g.early && g.early[k];
+    let tag = locked ? '不能搶' : early ? '偷按' : '';
+    let res = '';
+    if (g && g.result && g.phase === 'revealed' && g.result[k]) {
+      res = { right: '✓ +1', wrong: '✗ −1', none: '未舉牌' }[g.result[k]] || '';
+    }
+    return `<div class="score-card ${buzzed ? 'buzzed' : ''} ${locked || early ? 'locked' : ''}" style="border-color:${TEAM_COLORS[t]}">
+      <span class="tag">${tag || res}</span>
+      <div class="name" style="color:${TEAM_COLORS[t]}"><span class="dot ${presence[k] ? 'on' : ''}"></span>第 ${t} 隊</div>
+      <div class="pts">${sc[k] || 0}</div></div>`;
+  }).join('');
+}
+
+function mainHtml(g) {
+  if (!g || (g.status !== 'playing' && g.status !== 'finished')) {
+    return `<div class="lobby"><div class="qr-big">${QR}</div>
+      <div><h2>掃描 QR code 加入</h2><p>進去後選擇你們是第幾隊</p><p class="muted">等待老師開始比賽…</p><p class="url">${esc(studentUrl())}</p></div></div>`;
+  }
+  if (g.status === 'finished') {
+    const r = ranking(g.scores);
+    return `<h2 style="text-align:center;font-size:3.5vw;margin:0 0 3vh">比賽結果</h2><div class="rank-list">${r.map(x =>
+      `<div class="rank-row ${x.rank === 1 ? 'first' : ''}"><span>第 ${x.rank} 名</span><span style="color:${TEAM_COLORS[x.team]}">第 ${x.team} 隊</span><span style="text-align:right">${x.score} 分</span></div>`).join('')}</div>`;
+  }
+  const q = g.qs[g.idx];
+  let h = `<div><span class="pill ${q.t}">${typeLabel(q)}</span></div><div class="q-text">${esc(q.q)}</div>`;
+  if (q.t === 'mc') {
+    h += '<div class="opts">' + q.o.map((o, i) => `<div class="opt ${g.phase === 'revealed' && i === q.a ? 'right' : ''}"><b>${LETTERS[i]}</b><span>${esc(o)}</span></div>`).join('') + '</div>';
+  }
+  if (g.phase === 'revealed') {
+    h += `<div class="reveal">正確答案：<span class="ans">${esc(answerText(q))}</span>${q.e ? '<br>' + esc(q.e) : ''}</div>`;
+  } else if (q.t === 'tf') {
+    if (g.phase === 'countdown') {
+      const left = openAt(g) - serverNow();
+      h += left > 0 ? `<div class="banner count">${Math.ceil(left / 1000)}</div>` : '<div class="banner go">開始搶答！</div>';
+    } else if (g.phase === 'buzzed' && g.buzz) {
+      h += `<div class="banner" style="color:${TEAM_COLORS[g.buzz.team]}">第 ${g.buzz.team} 隊 搶到！</div>`;
+    }
+    if (g.msg && g.phase !== 'buzzed') h += `<div class="muted" style="text-align:center;font-size:1.6vw">${esc(g.msg)}</div>`;
+  } else if (g.phase === 'raise') {
+    h += '<div class="banner go">請舉牌！</div>';
+  }
+  h += `<div class="qr-mini">${QR}掃描加入</div>`;
+  return h;
+}
+
+function render() {
+  if (configMissing) return;
+  const g = game;
+  document.getElementById('prog').textContent = g && g.status === 'playing' ? `第 ${g.idx + 1} / ${g.qs.length} 題` : '';
+  const m = mainHtml(g), s = scoresHtml(g);
+  if (m !== lastMain) { lastMain = m; document.getElementById('main').innerHTML = m; }
+  if (s !== lastScores) { lastScores = s; document.getElementById('scores').innerHTML = s; }
+}
+
+if (db) {
+  db.ref('game').on('value', s => { game = s.val(); render(); });
+  db.ref('presence').on('value', s => { const v = s.val() || {}; presence = {}; Object.keys(v).forEach(k => presence[k] = true); render(); });
+  setInterval(() => { if (game && game.phase === 'countdown') render(); }, 150);
+}
+render();
+</script>
+</body>
+</html>
