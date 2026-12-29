@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>展開圖搶答｜投影幕</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="math.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script src="firebase-config.js"></script>
+<script src="common.js"></script>
+<script src="math-common.js"></script>
+</head>
+<body>
+<div class="ms">
+  <div class="ms-head"><h1>🧊 展開圖搶答</h1><div class="prog" id="prog"></div></div>
+  <div class="ms-main" id="main"></div>
+</div>
+<script>
+let game = null, presence = {}, lastKey = '', stopFold = null;
+const R = db ? db.ref(M_ROOT) : null;
+const URL_STU = new URL('math.html', location.href).href.split('?')[0];
+const QR = qrSvg(URL_STU, 8);
+const main = document.getElementById('main');
+
+function stage(g) {
+  if (!g || !g.status || g.status === 'idle') return 'idle';
+  if (g.status === 'finished') return 'finished';
+  if (g.idx < 0 || g.phase === 'ready') return 'ready';
+  if (g.phase === 'show') return serverNow() < g.showAt + M_SHOW_MS ? 'look' : 'answer';
+  return g.phase;
+}
+const chip = (t, done) => `<div class="ms-chip ${done ? 'done' : ''}" style="background:${TEAM_COLORS[t]}">第${t}組${done ? ' ✓' : ''}</div>`;
+const onlineTeams = () => TEAMS.filter(t => presence['t' + t]);
+
+function render() {
+  if (configMissing) return;
+  const g = game, st = stage(g);
+  document.getElementById('prog').textContent = g && g.status === 'playing' && g.idx >= 0 ? `第 ${g.idx + 1} / ${g.qs.length} 題` : '';
+  const answered = g && g.answers ? Object.keys(g.answers).sort().join(',') : '';
+  const key = st + '|' + (g ? g.idx : '') + '|' + (st === 'answer' || st === 'look' ? answered : '') + '|' + (st === 'idle' || st === 'ready' ? JSON.stringify(presence) : '');
+  if (key !== lastKey) {
+    lastKey = key;
+    if (stopFold) { stopFold(); stopFold = null; }
+    main.innerHTML = build(g, st);
+    if (st === 'reveal') {
+      const q = g.qs[g.idx], box = document.getElementById('fold');
+      if (q.ok && box) setTimeout(() => { stopFold = foldAnimation(box, q.faces, 3000); }, 400);
+    }
+  }
+  if (st === 'look') { const el = document.getElementById('cd'); if (el) el.textContent = Math.max(1, Math.ceil((g.showAt + M_SHOW_MS - serverNow()) / 1000)); }
+  if (st === 'answer') { const el = document.getElementById('sec'); if (el) el.textContent = Math.max(0, Math.ceil((g.showAt + M_SHOW_MS + M_ANSWER_MS - serverNow()) / 1000)); }
+}
+
+function build(g, st) {
+  if (st === 'idle' || st === 'ready') {
+    return `<div class="ms-lobby"><div class="qr-big" style="width:26vw">${QR}</div>
+      <div><h2>掃描 QR code 加入</h2><p>進去後選擇你們是第幾組</p>
+      <div class="ms-chips" style="margin:2vh 0">${TEAMS.map(t => chip(t, presence['t' + t])).join('')}</div>
+      <p class="muted">${st === 'ready' ? '題目準備好了，等老師開始第 1 題' : '等待老師開始遊戲…'}</p><p class="url">${esc(URL_STU)}</p></div></div>`;
+  }
+  if (st === 'finished') {
+    const r = ranking(g.scores), order = [r[1], r[0], r[2]], hs = ['42vh', '56vh', '32vh'], md = { 1: '🥇', 2: '🥈', 3: '🥉' };
+    return `<h2 style="text-align:center;font-size:3.4vw;margin:0">🏆 最後排名</h2>
+      <div class="podium">${order.map((x, i) => x ? `<div class="pod" style="height:${hs[i]};background:${TEAM_COLORS[x.team]};animation-delay:${[0.6, 1.2, 0][i]}s"><div class="medal">${md[x.rank] || ''}</div><div class="t">第 ${x.team} 組</div><div class="s">第 ${x.rank} 名</div><div class="s">${x.score} 分</div></div>` : '').join('')}</div>
+      <div class="muted" style="text-align:center;font-size:1.6vw;margin-top:1vh">${r.slice(3).map(x => `第 ${x.rank} 名：第 ${x.team} 組（${x.score} 分）`).join('　')}</div>`;
+  }
+  const q = g.qs[g.idx];
+  const head = `<div class="ms-qline"><span class="pill ${q.t === 'ox' ? 'mc' : ''}">${q.t === 'ox' ? '○✕ 題' : '寫名稱'}</span><span class="ms-qtext">${esc(q.q)}</span></div>`;
+  if (st === 'look' || st === 'answer') {
+    const done = TEAMS.map(t => !!(g.answers && g.answers['t' + t]));
+    const side = st === 'look'
+      ? `<div class="muted" style="text-align:center;font-size:2vw">準備作答</div><div class="ms-count" id="cd"></div>`
+      : `<div class="muted" style="text-align:center;font-size:2vw">剩下秒數</div><div class="ms-sec" id="sec"></div>
+         <div class="muted" style="text-align:center;font-size:1.6vw">已作答 ${done.filter(Boolean).length} 組</div>
+         <div class="ms-chips">${TEAMS.map((t, i) => chip(t, done[i])).join('')}</div>`;
+    return head + `<div class="ms-body"><div class="ms-net">${netSvg(q.faces)}</div><div class="ms-side">${side}</div></div><div class="qr-mini2">${QR}掃描加入</div>`;
+  }
+  if (st === 'reveal') {
+    const teams = TEAMS.map(t => {
+      const a = g.answers && g.answers['t' + t], gain = (g.gains && g.gains['t' + t]) || 0;
+      const ok = a && isCorrect(q, a.v);
+      return `<div class="ms-team ${a ? (ok ? 'ok' : 'no') : ''}"><span style="color:${TEAM_COLORS[t]}">第 ${t} 組</span><span>${esc(answerLabel(q, a && a.v))} ${a ? (ok ? '✓' : '✗') : ''}</span><span class="pts">${gain ? '+' + gain : '0'}</span></div>`;
+    }).join('');
+    const left = q.ok ? `<div class="fold-box" id="fold"></div>` : `<div style="position:absolute;inset:0 0 12vh 0">${netSvg(q.faces, { mark: true })}</div><div class="ms-why" style="position:absolute;left:0;right:0;bottom:0">✕ ${esc(q.why || '')}</div>`;
+    return head + `<div class="ms-body"><div class="ms-net">${left}</div><div class="ms-side">
+      <div class="muted" style="text-align:center;font-size:1.8vw">正確答案</div><div class="ms-ans">${esc(answerLabel(q, q.ans))}</div>
+      <div class="ms-teams">${teams}</div></div></div>`;
+  }
+  if (st === 'board') {
+    const r = ranking(g.scores), prev = g.prevRank || {};
+    return `<h2 style="text-align:center;font-size:3vw;margin:0 0 2vh">目前排名（第 ${g.idx + 1} 題後）</h2><div class="board">${r.map(x => {
+      const p = prev['t' + x.team], gain = (g.gains && g.gains['t' + x.team]) || 0;
+      const arrow = !p || p === x.rank ? '<span class="arrow-same">－</span>' : p > x.rank ? '<span class="arrow-up">▲</span>' : '<span class="arrow-down">▼</span>';
+      return `<div class="board-row" style="background:${TEAM_COLORS[x.team]}"><span>第 ${x.rank} 名</span>${arrow}<span>第 ${x.team} 組</span><span class="gain">${gain ? '+' + gain : ''}</span><span class="tot">${x.score}</span></div>`;
+    }).join('')}</div>`;
+  }
+  return '';
+}
+
+if (db) {
+  R.child('game').on('value', s => { game = s.val(); render(); });
+  R.child('presence').on('value', s => { const v = s.val() || {}; presence = {}; Object.keys(v).forEach(k => presence[k] = true); render(); });
+  setInterval(() => { if (game && game.phase === 'show') render(); }, 200);
+}
+render();
+</script>
+</body>
+</html>

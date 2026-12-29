@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>展開圖搶答｜學生端</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="math.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script src="common.js"></script>
+<script src="math-common.js"></script>
+</head>
+<body>
+<div class="m-stu" id="app"></div>
+<script>
+let team = Number(store('mq_team')) || 0;
+let game = null, presenceRef = null, connected = false, oxSel = null, sending = false;
+const app = document.getElementById('app');
+let lastKey = '';
+const R = db ? db.ref(M_ROOT) : null;
+
+function setPresence() {
+  if (!db) return;
+  if (presenceRef) { presenceRef.remove(); presenceRef = null; }
+  if (!team) return;
+  presenceRef = R.child('presence/t' + team).push();
+  if (connected) { presenceRef.onDisconnect().remove(); presenceRef.set(true); }
+}
+if (db) db.ref('.info/connected').on('value', s => {
+  connected = !!s.val();
+  if (connected && presenceRef) { presenceRef.onDisconnect().remove(); presenceRef.set(true); }
+});
+function chooseTeam(t) { team = t; store('mq_team', String(t)); setPresence(); lastKey = ''; render(); }
+function changeTeam() { if (presenceRef) { presenceRef.remove(); presenceRef = null; } team = 0; store('mq_team', null); lastKey = ''; render(); }
+
+function stage(g) {
+  if (!g || g.status === 'idle' || !g.status) return 'idle';
+  if (g.status === 'finished') return 'finished';
+  if (g.idx < 0 || !g.phase || g.phase === 'ready') return 'ready';
+  if (g.phase === 'show') {
+    const now = serverNow(), st = g.showAt + M_SHOW_MS;
+    if (now < st) return 'look';
+    const mine = g.answers && g.answers['t' + team];
+    if (mine) return 'sent';
+    if (now > st + M_ANSWER_MS) return 'timeup';
+    return 'answer';
+  }
+  return g.phase; // reveal / board
+}
+
+function submit(v) {
+  if (sending || !game) return;
+  if (v === '' || v == null) return;
+  sending = true;
+  R.child('game/answers/t' + team).transaction(cur => {
+    if (cur) return;
+    return { v: v, at: firebase.database.ServerValue.TIMESTAMP };
+  }).finally(() => { sending = false; });
+}
+function sendName() { const el = document.getElementById('nameIn'); if (el) submit(el.value.trim()); }
+function setOx(v) { oxSel = v; document.querySelectorAll('.m-ox button').forEach(b => b.classList.toggle('sel', (b.dataset.v === '1') === v)); document.getElementById('sendOx').disabled = false; }
+
+function header() {
+  const sc = game && game.scores ? (game.scores['t' + team] || 0) : 0;
+  return `<div class="stu-top"><span class="team-chip" style="background:${TEAM_COLORS[team]}">第 ${team} 組</span>
+    <span>總分：<b style="font-size:1.4rem">${sc}</b></span>
+    <button class="link-btn" onclick="changeTeam()">更換組別</button></div>`;
+}
+
+function render() {
+  if (configMissing) return;
+  if (!team) {
+    const h = `<h1 style="text-align:center">展開圖搶答</h1><p class="muted" style="text-align:center;font-size:1.2rem">請選擇你們是第幾組</p>
+      <div class="pick-grid">${TEAMS.map(t => `<button style="background:${TEAM_COLORS[t]}" onclick="chooseTeam(${t})">第 ${t} 組</button>`).join('')}</div>`;
+    if (lastKey !== 'pick') { lastKey = 'pick'; app.innerHTML = h; }
+    return;
+  }
+  const g = game, st = stage(g);
+  const key = st + '|' + (g ? g.idx : '') + '|' + (g && g.scores ? g.scores['t' + team] : '');
+  if (key !== lastKey) {
+    lastKey = key; oxSel = null;
+    let body = '';
+    const q = g && g.qs && g.idx >= 0 ? g.qs[g.idx] : null;
+    if (st === 'idle' || st === 'ready') body = '<div class="card m-big">等待老師開始…</div>';
+    else if (st === 'look') body = `<div class="card m-big">第 ${g.idx + 1} 題<br>看投影幕！準備作答<div class="m-count" id="cd"></div></div>`;
+    else if (st === 'answer') {
+      body = `<div class="card"><div class="m-timer"><div id="bar"></div></div><p class="m-q">${esc(q.q)}</p></div>`;
+      if (q.t === 'name') body += `<div class="card" style="display:grid;gap:12px"><input id="nameIn" class="m-input" placeholder="例如：五角柱" autocomplete="off" onkeydown="if(event.key==='Enter'&&!event.isComposing)sendName()">
+        <div class="m-hint">請寫「O角柱」或「O角錐」</div><button class="m-send" onclick="sendName()">送出</button></div>`;
+      else body += `<div class="card" style="display:grid;gap:14px"><div class="m-ox"><button class="o" data-v="1" onclick="setOx(true)">○</button><button class="x" data-v="0" onclick="setOx(false)">✕</button></div>
+        <button class="m-send" id="sendOx" disabled onclick="submit(oxSel)">送出</button></div>`;
+    }
+    else if (st === 'sent') body = `<div class="card m-big">已送出：<span style="color:var(--accent)">${esc(answerLabel(q, g.answers['t' + team].v))}</span><br><span class="muted" style="font-size:1.2rem">等待老師公布答案</span></div>`;
+    else if (st === 'timeup') body = '<div class="card m-big">時間到！<br><span class="muted" style="font-size:1.2rem">等待老師公布答案</span></div>';
+    else if (st === 'reveal') {
+      const a = g.answers && g.answers['t' + team];
+      const gain = (g.gains && g.gains['t' + team]) || 0;
+      const cls = !a ? 'none' : gain > 0 ? 'ok' : 'no';
+      body = `<div class="m-result ${cls}">${!a ? '沒有作答' : gain > 0 ? '答對了！ +' + gain : '答錯了'}<small>正確答案：${esc(answerLabel(q, q.ans))}${a ? '　你們的答案：' + esc(answerLabel(q, a.v)) : ''}</small></div>`;
+    }
+    else if (st === 'board') {
+      const r = ranking(g.scores).find(x => x.team === team);
+      body = `<div class="card m-big">目前第 ${r.rank} 名<br><span style="font-size:1.4rem">總分 ${r.score} 分</span></div>`;
+    }
+    else if (st === 'finished') {
+      const r = ranking(g.scores).find(x => x.team === team);
+      body = `<div class="card m-big">遊戲結束！<br>第 ${r.rank} 名・${r.score} 分</div>`;
+    }
+    app.innerHTML = header() + body;
+    const inp = document.getElementById('nameIn'); if (inp) inp.focus();
+  }
+  // 每次更新計時
+  if (st === 'look') { const el = document.getElementById('cd'); if (el) el.textContent = Math.max(1, Math.ceil((g.showAt + M_SHOW_MS - serverNow()) / 1000)); }
+  if (st === 'answer') { const el = document.getElementById('bar'); if (el) el.style.width = Math.max(0, 100 * (g.showAt + M_SHOW_MS + M_ANSWER_MS - serverNow()) / M_ANSWER_MS) + '%'; }
+}
+
+if (db) {
+  setPresence();
+  R.child('game').on('value', s => { game = s.val(); render(); });
+  setInterval(() => { if (game && game.phase === 'show') render(); }, 200);
+}
+render();
+</script>
+</body>
+</html>

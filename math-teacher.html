@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>展開圖搶答｜教師端</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="math.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="firebase-config.js"></script>
+<script src="common.js"></script>
+<script src="math-common.js"></script>
+<style>
+  .net-prev { height: 260px; background: #f8f9fa; border-radius: 12px; padding: 8px; }
+  .ans-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+  .ans-cell { border: 2px solid var(--line); border-radius: 12px; padding: 8px; text-align: center; font-weight: 700; min-height: 70px; }
+  .ans-cell b { display: block; }
+  .ans-cell.ok { background: #ebfbee; border-color: #2f9e44; } .ans-cell.no { background: #fff5f5; border-color: #e03131; }
+  .list { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+  .list div { font-size: .85rem; background: #f1f3f5; border-radius: 8px; padding: 6px; }
+  .list div.cur { background: #fff3bf; font-weight: 800; }
+  @media (max-width: 700px) { .ans-grid, .list { grid-template-columns: repeat(3, 1fr); } }
+</style>
+</head>
+<body>
+<div id="login" class="login card hidden">
+  <h2>展開圖搶答・教師端</h2>
+  <input id="pw" type="password" inputmode="numeric" placeholder="請輸入密碼" onkeydown="if(event.key==='Enter')login()">
+  <button class="btn primary big" style="width:100%" onclick="login()">進入</button>
+  <p id="pwErr" class="muted"></p>
+</div>
+
+<div id="app" class="tch hidden">
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">🧊 展開圖搶答・主持人</h2>
+      <div class="row">
+        <a class="btn" href="math-screen.html" target="_blank">開投影幕畫面</a>
+        <button class="btn primary" onclick="newGame()">產生新的 10 題</button>
+      </div>
+    </div>
+    <p class="muted" style="margin:8px 0 0" id="online"></p>
+  </div>
+  <div class="card" id="ctrl"></div>
+  <div class="card">
+    <h2>各組分數（可手動修正）</h2>
+    <div class="team-table" id="teams"></div>
+  </div>
+  <div class="card">
+    <h2>工具</h2>
+    <div class="row">
+      <button class="btn" onclick="rerollCurrent()">重出即將出現的題目</button>
+      <button class="btn bad" onclick="endGame()">結束遊戲回到等待畫面</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let game = null, presence = {};
+const R = db ? db.ref(M_ROOT) : null;
+const upd = o => R.child('game').update(o);
+
+function login() {
+  if (document.getElementById('pw').value.trim() === TEACHER_PASSWORD) { try { sessionStorage.setItem('mq_t', '1'); } catch (e) {} showApp(); }
+  else document.getElementById('pwErr').textContent = '密碼錯誤';
+}
+function showApp() {
+  document.getElementById('login').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  R.child('game').on('value', s => { game = s.val(); render(); });
+  R.child('presence').on('value', s => { const v = s.val() || {}; presence = {}; Object.keys(v).forEach(k => presence[k] = true); render(); });
+  setInterval(() => { if (game && game.phase === 'show') render(); }, 250);
+}
+
+function zeroScores() { const o = {}; TEAMS.forEach(t => o['t' + t] = 0); return o; }
+async function newGame() {
+  if (game && game.status === 'playing' && !confirm('目前遊戲進行中，確定重新產生 10 題並把分數歸零？')) return;
+  await R.child('game').set({ status: 'playing', idx: -1, phase: 'ready', qs: makeGame(), scores: zeroScores() });
+}
+function nextQ() {
+  if (game.idx >= game.qs.length - 1) return;
+  upd({ idx: game.idx + 1, phase: 'show', showAt: firebase.database.ServerValue.TIMESTAMP, answers: null, gains: null });
+}
+function reveal() {
+  const q = game.qs[game.idx], start = game.showAt + M_SHOW_MS;
+  const gains = {}, scores = Object.assign(zeroScores(), game.scores || {}), prevRank = {};
+  ranking(scores).forEach(x => prevRank['t' + x.team] = x.rank);
+  TEAMS.forEach(t => { const k = 't' + t; gains[k] = pointsFor(q, game.answers && game.answers[k], start); scores[k] += gains[k]; });
+  upd({ phase: 'reveal', gains, scores, prevRank });
+}
+function board() { upd({ phase: 'board' }); }
+function finish() { upd({ status: 'finished', phase: null }); }
+function endGame() { if (confirm('結束遊戲並回到等待畫面？')) R.child('game').set({ status: 'idle' }); }
+function adjust(t, d) { R.child('game/scores/t' + t).set(firebase.database.ServerValue.increment(d)); }
+function rerollCurrent() {
+  if (!game || game.status !== 'playing') return;
+  const i = game.idx + 1; if (i >= game.qs.length) return;
+  const old = game.qs[i];
+  R.child('game/qs/' + i).set(roundQ(makeQuestion(old.t)));
+}
+
+function ctrlHtml(g) {
+  if (!g || g.status !== 'playing') {
+    if (g && g.status === 'finished') return `<h2>遊戲結束</h2><p>投影幕正在顯示頒獎台。</p><button class="btn primary big" onclick="newGame()">再玩一次（新的 10 題）</button>`;
+    return '<h2>等待開始</h2><p class="muted">按上方「產生新的 10 題」，學生掃投影幕上的 QR code 加入。</p>';
+  }
+  const list = `<div class="list" style="margin-bottom:12px">${g.qs.map((q, i) => `<div class="${i === g.idx ? 'cur' : ''}">${i + 1}. ${q.t === 'ox' ? '○✕ ' + esc(q.target) : '寫名稱'}</div>`).join('')}</div>`;
+  if (g.idx < 0) {
+    const q = g.qs[0];
+    return list + `<p>第 1 題預覽：${esc(q.q)}（答案：${esc(answerLabel(q, q.ans))}）</p><div class="net-prev">${netSvg(q.faces, { mark: true })}</div>
+      <div class="row" style="margin-top:12px"><button class="btn primary big" onclick="nextQ()">開始第 1 題 ▶</button></div>`;
+  }
+  const q = g.qs[g.idx], last = g.idx >= g.qs.length - 1;
+  let h = list + `<div class="row" style="justify-content:space-between"><span class="pill ${q.t === 'ox' ? 'mc' : ''}">第 ${g.idx + 1} 題・${q.t === 'ox' ? '○✕ 題' : '寫名稱'}</span></div>
+    <p class="q-text">${esc(q.q)}</p>
+    <div class="answer-box">答案：${esc(answerLabel(q, q.ans))}${q.why ? '<small>' + esc(q.why) + '</small>' : ''}</div>
+    <div class="net-prev" style="margin-top:10px">${netSvg(q.faces, { mark: true })}</div>`;
+  const cells = TEAMS.map(t => {
+    const a = g.answers && g.answers['t' + t];
+    const cls = g.phase !== 'show' && a ? (isCorrect(q, a.v) ? 'ok' : 'no') : '';
+    const txt = a ? (g.phase === 'show' ? '已作答' : esc(answerLabel(q, a.v))) : (presence['t' + t] ? '作答中…' : '未連線');
+    const gain = g.phase !== 'show' && g.gains ? ' +' + (g.gains['t' + t] || 0) : '';
+    return `<div class="ans-cell ${cls}"><b style="color:${TEAM_COLORS[t]}">第 ${t} 組</b>${txt}${gain}</div>`;
+  }).join('');
+  h += `<h2 style="margin-top:14px">各組作答</h2><div class="ans-grid">${cells}</div><div class="row" style="margin-top:14px">`;
+  if (g.phase === 'show') {
+    const now = serverNow(), st = g.showAt + M_SHOW_MS, left = st + M_ANSWER_MS - now;
+    const n = g.answers ? Object.keys(g.answers).length : 0, on = TEAMS.filter(t => presence['t' + t]).length;
+    const allDone = on > 0 && TEAMS.filter(t => presence['t' + t]).every(t => g.answers && g.answers['t' + t]);
+    const info = now < st ? `看題目倒數 ${Math.ceil((st - now) / 1000)} 秒` : left > 0 ? `作答中，剩 ${Math.ceil(left / 1000)} 秒（已作答 ${n} 組）` : '時間到！';
+    h += `<div class="alert" style="flex:1">${info}${allDone ? '　✔ 全部作答完畢' : ''}</div>
+      <button class="btn ${allDone || left <= 0 ? 'ok' : 'warn'} big" onclick="reveal()">公布答案</button>`;
+  } else if (g.phase === 'reveal') {
+    h += `<button class="btn primary big" onclick="board()">看分數與排名 ▶</button>`;
+  } else if (g.phase === 'board') {
+    h += last ? `<button class="btn ok big" onclick="finish()">🏆 公布最後排名</button>` : `<button class="btn primary big" onclick="nextQ()">下一題（第 ${g.idx + 2} 題）▶</button>`;
+  }
+  return h + '</div>';
+}
+
+function teamsHtml(g) {
+  const sc = (g && g.scores) || {};
+  return TEAMS.map(t => `<div class="team-col" style="border-color:${TEAM_COLORS[t]}">
+    <div style="color:${TEAM_COLORS[t]};font-weight:800"><span class="dot ${presence['t' + t] ? 'on' : ''}" style="width:10px;height:10px"></span>第 ${t} 組</div>
+    <div class="pts">${sc['t' + t] || 0}</div>
+    <div class="adj"><button onclick="adjust(${t},-100)">−</button><button onclick="adjust(${t},100)">＋</button></div></div>`).join('');
+}
+
+let lc = '', lt = '';
+function render() {
+  const c = ctrlHtml(game), t = teamsHtml(game);
+  if (c !== lc) { lc = c; document.getElementById('ctrl').innerHTML = c; }
+  if (t !== lt) { lt = t; document.getElementById('teams').innerHTML = t; }
+  document.getElementById('online').textContent = '已連線：' + (TEAMS.filter(x => presence['t' + x]).map(x => '第' + x + '組').join('、') || '還沒有組別連線');
+}
+
+if (!configMissing) {
+  let ok = false; try { ok = sessionStorage.getItem('mq_t') === '1'; } catch (e) {}
+  if (ok) showApp(); else document.getElementById('login').classList.remove('hidden');
+}
+</script>
+</body>
+</html>
